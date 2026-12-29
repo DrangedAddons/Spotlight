@@ -1,58 +1,71 @@
 ---------------------------------------------------------
---  Spotlight - settings, slot assignments, unit lookup
+--  Spotlight - settings, spotlights, layouts, unit lookup
 --  Author: Dranged
 ---------------------------------------------------------
--- A grid of up to 20 unit frames, each showing what its slot
--- is assigned to. An assignment is a table:
+-- A spotlight is a grid of up to 20 unit frames. There can be several, each
+-- with its own slots, layouts, switches and load conditions (NS.db.grids).
+-- Every function here that works on one takes it as its first argument, g.
+--
+-- Each slot of a spotlight shows what it is assigned to. An assignment:
 --   { kind = "target" | "targettarget" | "focus" | "focustarget" | "player" | "pet"
 --          | "boss" | "tank" | "healer" | "member",
 --     n    = which tank / healer / boss (1, 2, ...),
 --     name = the group member's name (kind "member"),
---     of   = nil (the unit itself) | "target" | "pet"   (tank, healer, member) }
+--     of   = nil (the unit itself) | "target" | "pet"   (boss, tank, healer, member; a boss has no pet) }
 -- NS.ResolveUnit turns one into a unit token out of combat; the frame's secure
 -- "unit" attribute carries it through a fight.
 local ADDON, NS = ...
 
+local issecret = issecretvalue or function() return false end
 local MAX_SLOTS = 20      -- EllesmereUI caps its own Extra Frames at the same number
 NS.MAX_SLOTS = MAX_SLOTS
+NS.MAX_GRIDS = 8          -- spotlights; every frame of every one is in EllesmereUI's update passes
+NS.MAX_BOSSES = 10        -- boss1..boss10 on the menu; the game fills as many as the fight has
 
+-- Shared by every spotlight.
 local DEFAULTS = {
-    enabled = true,
-    locked = false,     -- unlocked: drag the grid, click a frame to assign it. A new install starts unlocked.
-    showSolo = true,    -- when the grid shows: alone, in a party, in a raid
-    showParty = true,
-    showRaid = true,
-    perSize = true,     -- a layout of its own for a party and for each raid size
-    layouts = {},       -- [tier] = { pos, cols, rows, grow, spacing, width, height }; see NS.Layout
     useEUI = true,      -- build the frames with EllesmereUI's raid frame code when it is running
-    showTag = true,     -- the small label saying what a frame is (Target, Tank 1)
-    hideEmpty = true,   -- hide a frame while its unit isn't there
     sample = true,      -- own frames: while unlocked, draw made-up units where nobody is
     theme = "auto",
     minimap = { hide = false },
-    assign = {
-        { kind = "target" },
-        { kind = "targettarget" },
-        { kind = "tank", n = 1 },
-        { kind = "tank", n = 2 },
-        { kind = "focus" },
-    },
+}
+
+-- One spotlight.
+local GRID_DEFAULTS = {
+    name = "Spotlight",
+    enabled = true,
+    locked = false,     -- unlocked: drag the grid, click a frame to pick its unit. A new one starts unlocked.
+    showTag = true,     -- the small label saying what a frame is (Target, Tank 1)
+    hideEmpty = true,   -- hide a frame while its unit isn't there
+    perSize = true,     -- a layout of its own for a party and for each raid size
+    layouts = {},       -- [tier] = { pos, cols, rows, grow, spacing, width, height }; see NS.Layout
+    -- Load conditions: the spotlight shows where every ticked group type and place applies.
+    load = { solo = true, party = true, raid = true,
+             world = true, dungeon = true, raidInstance = true, bg = true,
+             combat = "any" },      -- "any" | "in" | "out"
+    assign = {},
+}
+local FIRST_ASSIGN = {
+    { kind = "target" }, { kind = "targettarget" }, { kind = "tank", n = 1 }, { kind = "tank", n = 2 }, { kind = "focus" },
 }
 
 function NS.Print(msg)
     print("|cffffd100Spotlight:|r " .. tostring(msg))
 end
 
+local function Copy(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, vv in pairs(v) do t[k] = Copy(vv) end
+    return t
+end
+
 local function Fill(db, defaults)
     for k, v in pairs(defaults) do
         if db[k] == nil then
-            if type(v) == "table" then
-                db[k] = {}
-                Fill(db[k], v)
-                for i, item in ipairs(v) do if db[k][i] == nil then db[k][i] = item end end
-            else
-                db[k] = v
-            end
+            db[k] = Copy(v)
+        elseif type(v) == "table" and type(db[k]) == "table" and next(v) ~= nil and #v == 0 then
+            Fill(db[k], v)
         end
     end
 end
@@ -79,6 +92,10 @@ function NS.RaidProfile()
     return EUIProfile("EllesmereUIRaidFrames")
 end
 
+function NS.UnitFramesProfile()
+    return EUIProfile("EllesmereUIUnitFrames")
+end
+
 local function Round(n)
     return type(n) == "number" and math.floor(n + 0.5) or nil
 end
@@ -102,6 +119,87 @@ function NS.EUISize(tier)
 end
 
 ---------------------------------------------------------
+--  SECTION: The spotlights
+---------------------------------------------------------
+-- What a spotlight is doing this session and isn't saved: the layout picked
+-- for editing, and the layout last on screen.
+local runtime = setmetatable({}, { __mode = "k" })
+local function RT(g)
+    local r = runtime[g]
+    if not r then r = {}; runtime[g] = r end
+    return r
+end
+
+function NS.Grids()
+    return NS.db.grids
+end
+
+local function UniqueName(base)
+    local taken = {}
+    for _, g in ipairs(NS.db.grids) do taken[g.name] = true end
+    if not taken[base] then return base end
+    local n = 2
+    while taken[base .. " " .. n] do n = n + 1 end
+    return base .. " " .. n
+end
+
+-- Moves every saved position of a spotlight, so a new or copied one doesn't
+-- sit exactly on top of another.
+local function Nudge(g, dy)
+    for _, L in pairs(g.layouts) do
+        if L.pos then L.pos.y = (L.pos.y or 0) + dy end
+    end
+end
+
+-- A new spotlight: empty, or a copy of another (slots, layouts, switches and
+-- load conditions). It starts unlocked, a little below the others.
+function NS.NewGrid(from)
+    local db = NS.db
+    if #db.grids >= NS.MAX_GRIDS then return nil end
+    local g
+    if from then
+        g = Copy(from)
+        g.name = UniqueName(from.name .. " copy")
+        Nudge(g, -80)
+    else
+        g = { name = UniqueName("Spotlight " .. (#db.grids + 1)) }
+        g.layouts = { party = { pos = { point = "CENTER", rel = "CENTER", x = 0, y = 140 - 80 * #db.grids } } }
+    end
+    Fill(g, GRID_DEFAULTS)
+    g.locked = false
+    db.grids[#db.grids + 1] = g
+    return g
+end
+
+-- Removes a spotlight. The last one stays. Out of combat.
+function NS.DeleteGrid(g)
+    local grids = NS.db.grids
+    if #grids < 2 then return false end
+    for i, other in ipairs(grids) do
+        if other == g then
+            table.remove(grids, i)
+            if NS.DropGrid then NS.DropGrid(g) end
+            return true
+        end
+    end
+    return false
+end
+
+-- Load conditions: is this a place the spotlight is for? (Its group types are
+-- checked where the grid is shown: the game does that part itself, in combat too.)
+function NS.PlaceKey()
+    local _, kind = IsInInstance()
+    if kind == "party" or kind == "scenario" then return "dungeon" end
+    if kind == "raid" then return "raidInstance" end
+    if kind == "pvp" or kind == "arena" then return "bg" end
+    return "world"
+end
+
+function NS.PlaceOk(g)
+    return g.load[NS.PlaceKey()] ~= false
+end
+
+---------------------------------------------------------
 --  SECTION: Layouts, one per group size
 ---------------------------------------------------------
 -- The sizes EllesmereUI's raid frames switch between, plus a party (which is
@@ -115,8 +213,8 @@ end
 
 -- The group size in force. In a raid this asks EllesmereUI, so the grid changes
 -- at the member counts its raid frames change at; without it, at the usual ones.
-function NS.ActiveTier()
-    if not NS.db.perSize or not IsInRaid() then return "party" end
+function NS.ActiveTier(g)
+    if not g.perSize or not IsInRaid() then return "party" end
     local tier = NS.EUI and NS.EUI.Tier and NS.EUI.Tier()
     if tier then return tier end
     local n = GetNumGroupMembers() or 0
@@ -126,41 +224,42 @@ function NS.ActiveTier()
 end
 
 -- The layout on screen: the one for your group, or the one picked in the
--- settings window while the grid is unlocked.
-function NS.ShownTier()
-    if NS.editTier and not NS.db.locked and NS.db.perSize then return NS.editTier end
-    return NS.ActiveTier()
+-- settings window while the spotlight is unlocked.
+function NS.ShownTier(g)
+    local edit = RT(g).editTier
+    if edit and not g.locked and g.perSize then return edit end
+    return NS.ActiveTier(g)
 end
 
-local LAYOUT_KEYS = { "pos", "cols", "rows", "grow", "spacing", "width", "height" }
-local LAYOUT_DEFAULTS = { cols = 5, rows = 1, grow = "RIGHT", spacing = 0 }
-local lastTier      -- the layout last on screen: a new one starts as its copy
+local LAYOUT_KEYS = { "pos", "cols", "rows", "grow", "spacing", "width", "height", "tab" }
+local LAYOUT_DEFAULTS = { cols = 5, rows = 1, grow = "RIGHT", spacing = 0, tab = "TOPLEFT" }
+
+-- Where the hover tab of a locked spotlight sits, just outside the grid:
+-- { the tab's own point, the grid's point, x, y }. Each layout picks one, since
+-- the side with room depends on where that layout puts the grid.
+NS.TAB_SPOTS = {
+    TOPLEFT = { "BOTTOMLEFT", "TOPLEFT", 0, 2 }, TOP = { "BOTTOM", "TOP", 0, 2 }, TOPRIGHT = { "BOTTOMRIGHT", "TOPRIGHT", 0, 2 },
+    BOTTOMLEFT = { "TOPLEFT", "BOTTOMLEFT", 0, -2 }, BOTTOM = { "TOP", "BOTTOM", 0, -2 },
+    BOTTOMRIGHT = { "TOPRIGHT", "BOTTOMRIGHT", 0, -2 },
+    LEFT = { "RIGHT", "LEFT", -2, 0 }, RIGHT = { "LEFT", "RIGHT", 2, 0 },
+}
 
 local function CopyLayout(from, to)
-    for _, k in ipairs(LAYOUT_KEYS) do
-        local v = from[k]
-        if type(v) == "table" then
-            to[k] = {}
-            for kk, vv in pairs(v) do to[k][kk] = vv end
-        else
-            to[k] = v
-        end
-    end
+    for _, k in ipairs(LAYOUT_KEYS) do to[k] = Copy(from[k]) end
 end
 
 -- The layout for a group size. One that doesn't exist yet starts as a copy of
 -- the layout you were just using, with the frame size EllesmereUI uses there.
-function NS.Layout(tier)
-    local db = NS.db
-    local L = db.layouts[tier]
+function NS.Layout(g, tier)
+    local L = g.layouts[tier]
     if not L then
         L = {}
-        local from = db.layouts[lastTier or "party"] or db.layouts.party
+        local from = g.layouts[RT(g).lastTier or "party"] or g.layouts.party
         if from then
             CopyLayout(from, L)
             L.width, L.height = nil, nil
         end
-        db.layouts[tier] = L
+        g.layouts[tier] = L
     end
     for k, v in pairs(LAYOUT_DEFAULTS) do
         if L[k] == nil then L[k] = v end
@@ -172,45 +271,40 @@ function NS.Layout(tier)
     return L
 end
 
-function NS.L()
-    local tier = NS.ShownTier()
-    local L = NS.Layout(tier)
-    lastTier = tier
+function NS.L(g)
+    local tier = NS.ShownTier(g)
+    local L = NS.Layout(g, tier)
+    RT(g).lastTier = tier
     return L
 end
 
--- Picks the layout to set up, from the settings window. Unlocks the grid, so
--- what the sliders change is what is on screen. nil: back to your group's.
-function NS.EditTier(tier)
-    if tier == NS.ActiveTier() then tier = nil end
-    if tier and NS.db.locked then
+-- Picks the layout to set up, from the settings window. Unlocks the spotlight,
+-- so what the sliders change is what is on screen. nil: back to your group's.
+function NS.EditTier(g, tier)
+    if tier == NS.ActiveTier(g) then tier = nil end
+    if tier and g.locked then
         if InCombatLockdown() then NS.Print("Not in combat.") return end
-        NS.db.locked = false
+        g.locked = false
     end
-    NS.editTier = tier
-    NS.Rebuild()
+    RT(g).editTier = tier
+    NS.Rebuild(g)
     if NS.UI and NS.UI.RefreshAll then NS.UI.RefreshAll() end
 end
 
-function NS.SlotCount()
-    local L = NS.L()
+function NS.SlotCount(g)
+    local L = NS.L(g)
     return math.min(MAX_SLOTS, L.cols * L.rows)
 end
 
 -- Sets the columns or the rows. The other one gives way where the two would
 -- make more than MAX_SLOTS frames.
-function NS.SetGrid(key, n)
-    local L = NS.L()
+function NS.SetGrid(g, key, n)
+    local L = NS.L(g)
     local other = key == "cols" and "rows" or "cols"
     n = math.max(1, math.min(MAX_SLOTS, math.floor(n + 0.5)))
     L[key] = n
     L[other] = math.max(1, math.min(L[other], math.floor(MAX_SLOTS / n)))
-    NS.Rebuild()
-end
-
-function NS.FrameSize()
-    local L = NS.L()
-    return L.width, L.height
+    NS.Rebuild(g)
 end
 
 ---------------------------------------------------------
@@ -222,9 +316,9 @@ local UNIT_FRAMES = {
 }
 
 -- What "Copy from" offers: EllesmereUI's party and raid frame sizes (one per
--- raid size it has), its unit frames, and Spotlight's own other layouts.
+-- raid size it has), its unit frames, and this spotlight's own other layouts.
 -- Each: { label, width, height, spacing } or { label, layout }.
-function NS.Sources()
+function NS.Sources(g)
     local out = {}
     local rf = NS.RaidProfile()
     if rf then
@@ -238,7 +332,7 @@ function NS.Sources()
             end
         end
     end
-    local uf = EUIProfile("EllesmereUIUnitFrames")
+    local uf = NS.UnitFramesProfile()
     if uf then
         for _, item in ipairs(UNIT_FRAMES) do
             local u = uf[item[1]]
@@ -248,34 +342,40 @@ function NS.Sources()
             end
         end
     end
-    local shown = NS.ShownTier()
+    local shown = NS.ShownTier(g)
     for _, tier in ipairs(NS.TIERS) do
-        if tier ~= shown and NS.db.layouts[tier] then
-            out[#out + 1] = { label = "Spotlight " .. NS.TierLabel(tier) .. " layout", layout = NS.db.layouts[tier] }
+        if tier ~= shown and g.layouts[tier] then
+            out[#out + 1] = { label = NS.TierLabel(tier) .. " layout", layout = g.layouts[tier] }
         end
     end
     return out
 end
 
 -- An EllesmereUI source gives its frame size (and the raid frames' spacing).
--- Another Spotlight layout gives everything, position included.
-function NS.CopyFrom(src)
+-- Another layout gives everything, position included.
+function NS.CopyFrom(g, src)
     if InCombatLockdown() then NS.Print("Not in combat.") return end
-    local L = NS.L()
+    local L = NS.L(g)
     if src.layout then
         CopyLayout(src.layout, L)
     else
         L.width, L.height = src.width or L.width, src.height or L.height
         if src.spacing then L.spacing = src.spacing end
     end
-    NS.PlaceBox()
-    NS.Rebuild()
+    NS.Rebuild(g)
     if NS.UI and NS.UI.RefreshAll then NS.UI.RefreshAll() end
 end
 
--- 0.1.0 saved a frame count and a frames-per-line count; up to 0.3.0 there
--- was one layout, kept at the top level of the settings.
+---------------------------------------------------------
+--  SECTION: Settings saved by older versions
+---------------------------------------------------------
+-- 0.1.0 saved a frame count and a frames-per-line count. Up to 0.3.0 there was
+-- one layout at the top level (LAYOUT_KEYS without "tab"). Up to 0.4.0 there was one spotlight, its
+-- settings at the top level.
+local OLD_GRID_KEYS = { "enabled", "locked", "showTag", "hideEmpty", "perSize", "layouts", "assign" }
+
 local function Migrate(db)
+    if db.grids then return end
     if db.slots then
         if not db.cols then
             local per = math.max(1, math.min(db.perLine or db.slots, db.slots))
@@ -296,6 +396,19 @@ local function Migrate(db)
     end
     for _, k in ipairs(LAYOUT_KEYS) do db[k] = nil end
     db.matchRaid = nil
+
+    local g = { name = "Spotlight 1" }
+    local had = false
+    for _, k in ipairs(OLD_GRID_KEYS) do
+        if db[k] ~= nil then had = true end
+        g[k], db[k] = db[k], nil
+    end
+    if db.showSolo ~= nil or db.showParty ~= nil or db.showRaid ~= nil then
+        g.load = { solo = db.showSolo ~= false, party = db.showParty ~= false, raid = db.showRaid ~= false }
+    end
+    db.showSolo, db.showParty, db.showRaid = nil, nil, nil
+    if not had then g.assign = Copy(FIRST_ASSIGN) end     -- a new install
+    db.grids = { g }
 end
 
 ---------------------------------------------------------
@@ -308,15 +421,22 @@ local FIXED = {
 NS.FIXED_ORDER = { "target", "targettarget", "focus", "focustarget", "player", "pet" }
 
 -- What a slot shows, in words: "Target", "Tank 2", "Fenwick's Target".
-function NS.AssignLabel(a)
+-- live: with who fills a numbered boss, tank or healer right now, where the
+-- game says: "Boss 1 (Chillhowl)", "Tank 2 (Aldric)'s Target".
+function NS.AssignLabel(a, live)
     if not a then return nil end
     if FIXED[a.kind] then return FIXED[a.kind] end
-    if a.kind == "boss" then return "Boss " .. (a.n or 1) .. " Target" end
     local base
-    if a.kind == "tank" then base = "Tank " .. (a.n or 1)
+    if a.kind == "boss" then base = "Boss " .. (a.n or 1)
+    elseif a.kind == "tank" then base = "Tank " .. (a.n or 1)
     elseif a.kind == "healer" then base = "Healer " .. (a.n or 1)
     elseif a.kind == "member" then base = a.name or "?"
     else return nil end
+    if live and a.kind ~= "member" then
+        local unit = NS.ResolveUnit({ kind = a.kind, n = a.n })
+        local who = unit and UnitExists(unit) and UnitName(unit)
+        if who and not issecret(who) then base = base .. " (" .. who .. ")" end
+    end
     if a.of == "target" then return base .. "'s Target" end
     if a.of == "pet" then return base .. "'s Pet" end
     return base
@@ -365,7 +485,7 @@ end
 function NS.ResolveUnit(a)
     if not a then return nil end
     if FIXED[a.kind] then return a.kind end
-    if a.kind == "boss" then return "boss" .. (a.n or 1) .. "target" end
+    if a.kind == "boss" then return "boss" .. (a.n or 1) .. (a.of == "target" and "target" or "") end
     local unit
     if a.kind == "member" then
         for _, u in ipairs(NS.GroupUnits()) do
@@ -386,13 +506,13 @@ function NS.ResolveUnit(a)
     return unit
 end
 
-function NS.SetAssign(slot, a)
-    NS.db.assign[slot] = a or false
-    NS.Rebuild()
+function NS.SetAssign(g, slot, a)
+    g.assign[slot] = a or false
+    NS.Rebuild(g)
 end
 
-function NS.GetAssign(slot)
-    return NS.db.assign[slot] or nil
+function NS.GetAssign(g, slot)
+    return g.assign[slot] or nil
 end
 
 ---------------------------------------------------------
@@ -403,9 +523,20 @@ ev:RegisterEvent("ADDON_LOADED")
 ev:SetScript("OnEvent", function(self, event, name)
     if event == "ADDON_LOADED" and name == ADDON then
         SpotlightCharDB = SpotlightCharDB or {}
-        Migrate(SpotlightCharDB)
-        Fill(SpotlightCharDB, DEFAULTS)
-        NS.db = SpotlightCharDB
+        local db = SpotlightCharDB
+        Migrate(db)
+        Fill(db, DEFAULTS)
+        for _, g in ipairs(db.grids) do Fill(g, GRID_DEFAULTS) end
+        -- Up to 0.4.0 a boss slot always meant the boss's target.
+        if (db.schema or 1) < 2 then
+            for _, g in ipairs(db.grids) do
+                for _, a in pairs(g.assign) do
+                    if type(a) == "table" and a.kind == "boss" and not a.of then a.of = "target" end
+                end
+            end
+            db.schema = 2
+        end
+        NS.db = db
         self:UnregisterEvent("ADDON_LOADED")
         self:RegisterEvent("PLAYER_LOGIN")
     elseif event == "PLAYER_LOGIN" then
@@ -413,11 +544,17 @@ ev:SetScript("OnEvent", function(self, event, name)
     end
 end)
 
-function NS.SetLocked(on)
+-- Locks or unlocks one spotlight, or all of them (g nil). A locked one goes
+-- back to your group's own layout.
+function NS.SetLocked(g, on)
     if InCombatLockdown() then NS.Print("Not in combat.") return end
-    NS.db.locked = on and true or false
-    if NS.db.locked then NS.editTier = nil end     -- locked: your group's own layout again
-    NS.Rebuild()
+    for _, each in ipairs(NS.db.grids) do
+        if g == nil or each == g then
+            each.locked = on and true or false
+            if each.locked then RT(each).editTier = nil end
+        end
+    end
+    NS.Rebuild(g)
     if NS.UI and NS.UI.RefreshAll then NS.UI.RefreshAll() end
 end
 
@@ -426,8 +563,8 @@ SLASH_SPOTLIGHT2 = "/spot"
 SlashCmdList.SPOTLIGHT = function(msg)
     msg = (msg or ""):lower():match("^%s*(.-)%s*$")
     if not NS.db then return end
-    if msg == "lock" then NS.SetLocked(true)
-    elseif msg == "unlock" or msg == "edit" then NS.SetLocked(false)
+    if msg == "lock" then NS.SetLocked(nil, true)
+    elseif msg == "unlock" or msg == "edit" then NS.SetLocked(nil, false)
     else
         NS.ShowConfig()
     end

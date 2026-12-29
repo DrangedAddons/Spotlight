@@ -4,7 +4,7 @@
 ---------------------------------------------------------
 -- A popout list under an unlocked frame, as Cell's Spotlight Frame has: one
 -- row per thing a slot can show. Rows with an arrow open a second list beside
--- them: tanks and healers by number, and the people in your group for
+-- them: tanks, healers and bosses by number, and the people in your group for
 -- Player, Player's Target and Player's Pet.
 local ADDON, NS = ...
 local UI = NS.UI
@@ -12,11 +12,11 @@ local UI = NS.UI
 local issecret = issecretvalue or function() return false end
 local ROW_H, PAD = 20, 3
 local MAIN_W, SUB_W = 190, 170
-local ROLE_W = 250             -- "Healer 2's Target" and who that is now
+local ROLE_W = 250             -- "Healer 2 (Sunniva)'s Target"
 local PER_COLUMN = 20           -- a 40-player raid lists in two columns
 
 local main, sub
-local slot, cover       -- the slot being set, and the frame cover it opened from
+local grid, slot, cover     -- the spotlight and slot being set, and the frame cover it opened from
 
 ---------------------------------------------------------
 --  SECTION: The lists
@@ -50,11 +50,7 @@ local function MakeRow(list)
     row.arrow = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
     row.arrow:SetPoint("RIGHT", -6, 0)
     row.arrow:SetText(">")
-    row.hint = row:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-    row.hint:SetPoint("RIGHT", -8, 0)
-    row.hint:SetJustifyH("RIGHT")
-    row.hint:SetWordWrap(false)
-    row.text:SetPoint("RIGHT", row.hint, "LEFT", -4, 0)
+    row.text:SetPoint("RIGHT", -18, 0)
     row:SetScript("OnEnter", function(self)
         if list ~= main then return end
         if self.item.sub then OpenSub(self) else sub:Hide() end
@@ -76,7 +72,7 @@ local function MakeList(name)
     f.rows = {}
     f:Hide()
 
-    -- items: { text, class = token for the colour, hint, header, off, sel, sub = function, pick = function }
+    -- items: { text, class = token for the colour, header, off, sel, sub = function, pick = function }
     function f:Fill(items, width)
         local columns = math.max(1, math.ceil(#items / PER_COLUMN))
         local perCol = math.ceil(#items / columns)
@@ -94,7 +90,6 @@ local function MakeList(name)
             row:SetPoint("TOPLEFT", PAD + col * width, -PAD - pos * ROW_H)
             row:SetWidth(width)
             row.text:SetText(item.text)
-            row.hint:SetText(item.hint or "")
             row.arrow:SetShown(item.sub ~= nil)
             row:EnableMouse(not (item.header or item.off))
             if item.header then row.text:SetTextColor(r, g, b)
@@ -115,15 +110,15 @@ end
 ---------------------------------------------------------
 local function Pick(a)
     return function()
-        local s = slot
+        local g, s = grid, slot
         NS.CloseSlotMenu()
-        NS.SetAssign(s, a)
+        NS.SetAssign(g, s, a)
     end
 end
 
 -- The people in your group, you included. of: nil | "target" | "pet".
 local function Members(of)
-    local cur = NS.GetAssign(slot)
+    local cur = NS.GetAssign(grid, slot)
     local items = {}
     for _, unit in ipairs(NS.GroupUnits()) do
         local name = UnitName(unit)
@@ -137,26 +132,34 @@ local function Members(of)
     return items
 end
 
--- Tank 1-3 or Healer 1-3, then their targets. The hint names who fills it now.
+-- Tank 1-3 or Healer 1-3, then their targets, each with who fills it now.
 local function Roles(kind)
-    local cur = NS.GetAssign(slot)
+    local cur = NS.GetAssign(grid, slot)
     local items = {}
     for _, of in ipairs({ false, "target" }) do
         for n = 1, 3 do
             local a = { kind = kind, n = n, of = of or nil }
-            local unit = NS.ResolveUnit({ kind = kind, n = n })
-            local who = unit and UnitName(unit)
-            if who and issecret(who) then who = nil end
-            items[#items + 1] = { text = NS.AssignLabel(a), hint = who, pick = Pick(a), sel = NS.SameAssign(a, cur) }
+            items[#items + 1] = { text = NS.AssignLabel(a, true), pick = Pick(a), sel = NS.SameAssign(a, cur) }
         end
     end
     return items
 end
 
+-- Boss 1-10, or their targets, each with the boss in that unit now.
+local function Bosses(of)
+    local cur = NS.GetAssign(grid, slot)
+    local items = {}
+    for n = 1, NS.MAX_BOSSES do
+        local a = { kind = "boss", n = n, of = of }
+        items[#items + 1] = { text = NS.AssignLabel(a, true), pick = Pick(a), sel = NS.SameAssign(a, cur) }
+    end
+    return items
+end
+
 local function MainItems()
-    local cur = NS.GetAssign(slot)
+    local cur = NS.GetAssign(grid, slot)
     local kind, of = cur and cur.kind, cur and cur.of
-    local items = { { text = "Slot " .. slot .. ": " .. (NS.AssignLabel(cur) or "empty"), header = true } }
+    local items = { { text = "Slot " .. slot .. ": " .. (NS.AssignLabel(cur, true) or "empty"), header = true } }
     for _, k in ipairs(NS.FIXED_ORDER) do
         local a = { kind = k }
         items[#items + 1] = { text = NS.AssignLabel(a), pick = Pick(a), sel = kind == k }
@@ -168,8 +171,10 @@ local function MainItems()
         sub = function() return Members("target") end }
     items[#items + 1] = { text = "Player's Pet", sel = kind == "member" and of == "pet",
         sub = function() return Members("pet") end }
-    local boss = { kind = "boss", n = 1 }
-    items[#items + 1] = { text = NS.AssignLabel(boss), pick = Pick(boss), sel = kind == "boss" }
+    items[#items + 1] = { text = "Boss", sel = kind == "boss" and not of, subWidth = ROLE_W,
+        sub = function() return Bosses(nil) end }
+    items[#items + 1] = { text = "Boss's Target", sel = kind == "boss" and of == "target", subWidth = ROLE_W,
+        sub = function() return Bosses("target") end }
     items[#items + 1] = { text = "Clear", pick = Pick(nil), off = cur == nil }
     return items
 end
@@ -196,17 +201,24 @@ local function Build()
 end
 
 -- Opens the menu under a slot's frame; a second call for the same slot closes it.
-function NS.OpenSlotMenu(i, anchor)
+function NS.OpenSlotMenu(g, i, anchor)
     if not main then Build() end
-    if main:IsShown() and slot == i then main:Hide() return end
-    slot, cover = i, anchor
+    if main:IsShown() and grid == g and slot == i then main:Hide() return end
+    grid, slot, cover = g, i, anchor
     sub:Hide()
-    main:Fill(MainItems(), MAIN_W)
+    local items = MainItems()
+    main:Fill(items, MAIN_W)
+    -- The first row names what the slot shows now, which can be long
+    -- ("Boss 1 (Chillhowl)'s Target"): the list widens to fit it.
+    local head = main.rows[1].text
+    local need = (head.GetUnboundedStringWidth and head:GetUnboundedStringWidth() or head:GetStringWidth() or 0) + 30
+    if need > MAIN_W then main:Fill(items, math.min(math.ceil(need), 340)) end
     main:ClearAllPoints()
     main:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -2)
     main:Show()
 end
 
-function NS.CloseSlotMenu()
-    if main then main:Hide() end
+-- Closes the menu; with a spotlight given, only if it is open for that one.
+function NS.CloseSlotMenu(g)
+    if main and (g == nil or g == grid) then main:Hide() end
 end

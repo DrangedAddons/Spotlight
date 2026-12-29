@@ -88,6 +88,112 @@ local function Proxy()
 end
 
 ---------------------------------------------------------
+--  SECTION: NPC colours
+---------------------------------------------------------
+-- EllesmereUI colours a raid frame's bar by class, and the game gives nearly
+-- every NPC the warrior class. Its Party Targets frames colour an NPC by how
+-- it stands to you instead (EUI_RaidFrames_PartyTargets.lua): grey once
+-- another group has tagged it, else the game's red, yellow or green. Spotlight
+-- does the same on its frames, with the colours picked under Enemy Colors in
+-- EllesmereUI's Unit Frames where there are any. Players keep their class colour.
+local painting      -- Spotlight is setting a bar's colour itself
+
+local function PickedColor(key)
+    local uf = NS.UnitFramesProfile()
+    local picked = uf and uf.enemyColors
+    local c = type(picked) == "table" and picked[key]
+    if type(c) == "table" and c.r and c.g and c.b then return c end
+end
+
+-- r, g, b for an NPC. Nothing for a player, or where the game won't say.
+local function NpcColor(unit)
+    local ok, r, g, b = pcall(function()
+        local player = UnitIsPlayer(unit)
+        if issecret(player) or player then return nil end
+        if UnitInPartyIsAI and UnitInPartyIsAI(unit) then return nil end
+        local tapped = UnitIsTapDenied and UnitIsTapDenied(unit)
+        if tapped and not issecret(tapped) then
+            local c = PickedColor("tapped")
+            if c then return c.r, c.g, c.b end
+            return 0.6, 0.6, 0.6
+        end
+        local reaction = UnitReaction(unit, "player")
+        if not reaction or issecret(reaction) then return nil end
+        local c = PickedColor(reaction <= 3 and "hostile" or reaction == 4 and "neutral" or "friendly")
+            or (FACTION_BAR_COLORS and FACTION_BAR_COLORS[reaction])
+        if c then return c.r, c.g, c.b end
+    end)
+    if ok then return r, g, b end
+end
+
+-- Lays the NPC colour over the class colour EllesmereUI just painted. Only in
+-- its class colour modes: the others (dark, health gradient, custom) aren't
+-- about who the unit is.
+local function Tint(b, alpha)
+    b.spotTintQueued = nil
+    local c = b.spotNpc
+    if not c then return end
+    local health = GetFFD(b).health
+    if not health then return end
+    local s = R._scaledProfile or R.db.profile
+    local mode = s.healthColorMode or "class"
+    if mode ~= "class" and mode ~= "classReactive" then return end
+    painting = true
+    local ok, err = pcall(function()
+        if not alpha then alpha = select(4, health:GetStatusBarColor()) end
+        if type(alpha) ~= "number" or issecret(alpha) then alpha = 1 end
+        if mode == "class" and R.RF_PaintHealthFill then
+            R.RF_PaintHealthFill(health, s, mode, c[1], c[2], c[3], alpha, GetFFD(b), b.spotUnit, false)
+        else
+            health:SetStatusBarColor(c[1], c[2], c[3], alpha)
+        end
+    end)
+    painting = false
+    if not ok then error(err, 0) end
+end
+
+-- EllesmereUI repaints its frames in passes of its own (a settings change, the
+-- roster moving), and Spotlight's are in those. Watching the bar's colour
+-- being set catches every one of them.
+local function WatchBar(b)
+    local health = GetFFD(b).health
+    if not health or b.spotBar == health or not hooksecurefunc then return end
+    b.spotBar = health
+    hooksecurefunc(health, "SetStatusBarColor", function(_, _, _, _, alpha)
+        if painting or not b.spotNpc then return end
+        local s = R._scaledProfile or R.db.profile
+        if s.healthGradientEnabled then
+            -- A gradient is laid on after this call returns: wait for it.
+            if not b.spotTintQueued then
+                b.spotTintQueued = true
+                C_Timer.After(0, function() Guard(Tint, b) end)
+            end
+        else
+            Guard(Tint, b, alpha)
+        end
+    end)
+end
+
+-- Works out the frame's NPC colour again. paint: lay it on now (the colour can
+-- change with nobody repainting: a mob turns hostile, or gets tagged).
+local function Npc(b, unit, paint)
+    local r, g, bl = NpcColor(unit)
+    local c = b.spotNpc
+    if not r then
+        b.spotNpc = nil
+        if c and paint then         -- a player now: EllesmereUI's class colour back
+            GetFFD(b)._hcR = nil
+            R._UpdateButtonHealth(b, unit)
+        end
+        return
+    end
+    if c and c[1] == r and c[2] == g and c[3] == bl then return end
+    b.spotNpc = { r, g, bl }
+    WatchBar(b)
+    if paint then Tint(b) end
+end
+
+---------------------------------------------------------
 --  SECTION: Repainting one frame
 ---------------------------------------------------------
 -- Range fading is for group members. EllesmereUI's check reads anyone else as
@@ -144,7 +250,9 @@ local function RefreshNow(b, unit)
     local _, class = UnitClass(unit)
     d.classToken = class
     if d.pingFrame then d.pingFrame:Hide() end
+    Npc(b, unit, false)     -- before the repaint, so the colour is right from its first paint
     R._RefreshAssignedButton(b, unit)
+    Tint(b)
     Range(b, unit)
 end
 
@@ -188,7 +296,7 @@ local UNIT_EVENTS = {
     "UNIT_HEALTH", "UNIT_MAXHEALTH", "UNIT_POWER_UPDATE", "UNIT_DISPLAYPOWER",
     "UNIT_ABSORB_AMOUNT_CHANGED", "UNIT_HEAL_ABSORB_AMOUNT_CHANGED", "UNIT_HEAL_PREDICTION",
     "UNIT_MAX_HEALTH_MODIFIERS_CHANGED", "UNIT_THREAT_LIST_UPDATE", "UNIT_THREAT_SITUATION_UPDATE",
-    "UNIT_NAME_UPDATE", "UNIT_CONNECTION", "UNIT_IN_RANGE_UPDATE",
+    "UNIT_NAME_UPDATE", "UNIT_CONNECTION", "UNIT_IN_RANGE_UPDATE", "UNIT_FACTION",
 }
 
 local function OnUnitEvent(b, event)
@@ -216,6 +324,8 @@ local function OnUnitEvent(b, event)
         if R._UpdateCombatIconFor then R._UpdateCombatIconFor(unit, b) end
     elseif event == "UNIT_LEVEL" then
         if R._RFRepaintLevel then R._RFRepaintLevel(b) end
+    elseif event == "UNIT_FACTION" then     -- turned hostile or friendly, or was tagged
+        Npc(b, unit, true)
     else    -- UNIT_NAME_UPDATE, UNIT_CONNECTION
         UpdateButton(b)
         if event == "UNIT_CONNECTION" then Range(b, unit) end
@@ -235,7 +345,7 @@ local function StartDriver()
     driver = CreateFrame("Frame")
     for _, e in ipairs({ "PLAYER_TARGET_CHANGED", "PLAYER_FOCUS_CHANGED", "UNIT_PET", "RAID_TARGET_UPDATE",
         "READY_CHECK", "READY_CHECK_CONFIRM", "READY_CHECK_FINISHED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
-        "PLAYER_FLAGS_CHANGED", "PLAYER_ROLES_ASSIGNED", "GROUP_ROSTER_UPDATE" }) do
+        "PLAYER_FLAGS_CHANGED", "PLAYER_ROLES_ASSIGNED", "GROUP_ROSTER_UPDATE", "INSTANCE_ENCOUNTER_ENGAGE_UNIT" }) do
         pcall(driver.RegisterEvent, driver, e)
     end
     driver:SetScript("OnEvent", function(_, event)
@@ -251,8 +361,8 @@ local function StartDriver()
             Each(function(b, unit)
                 if unit:find("pet", 1, true) then EUI.Refresh(b) end
             end)
-        elseif event == "GROUP_ROSTER_UPDATE" then
-            Each(Check)
+        elseif event == "GROUP_ROSTER_UPDATE" or event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
+            Each(Check)     -- a raid or boss unit may have somebody else in it now
         elseif event == "READY_CHECK" or event == "READY_CHECK_CONFIRM" or event == "READY_CHECK_FINISHED" then
             local ready = rawget(I, "UpdateReadyCheck")
             if ready then
@@ -283,6 +393,7 @@ local function StartDriver()
                     Guard(function()
                         R._UpdateButtonHealth(b, unit)
                         Power(b, GetFFD(b), unit, false)
+                        Npc(b, unit, true)
                     end)
                     Guard(Check, b, unit)
                 end
@@ -374,7 +485,7 @@ function EUI.SetUnit(b, unit)
     local tracker = b.spotTracker
     tracker:UnregisterAllEvents()
     UnregisterUnitWatch(b)
-    b.spotUnit, b.spotGuid = unit, nil
+    b.spotUnit, b.spotGuid, b.spotNpc = unit, nil, nil
     if not unit then
         b:SetAttribute("unit", nil)
         b:Hide()

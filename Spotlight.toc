@@ -2,7 +2,7 @@
 ## Title: Spotlight
 ## Notes: A separate grid of raid-style frames for the units you pick: your target, its target, your focus, tanks, healers or any group member.
 ## Author: Dranged
-## Version: 0.4.0
+## Version: 0.5.0
 ## X-DrangedAddons-Games: _forever_
 ## X-DrangedHub-Frame: SpotlightConfig
 ## X-DrangedHub-Open: /spotlight

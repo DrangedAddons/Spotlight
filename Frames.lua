@@ -1,8 +1,11 @@
 ---------------------------------------------------------
---  Spotlight - the grid and its unit frames
+--  Spotlight - the grids and their unit frames
 --  Author: Dranged
 ---------------------------------------------------------
--- The grid is columns x rows of slots. Each slot has a placeholder box, a cover that
+-- Each spotlight (Core.lua) is drawn by a view: a box, its slots, a drag bar
+-- and a hover tab. A deleted spotlight's view is kept and given to the next
+-- new one, since the game can't destroy frames.
+-- A grid is columns x rows of slots. Each slot has a placeholder box, a cover that
 -- takes the clicks while the grid is unlocked, and one secure unit frame.
 -- With EllesmereUI's Raid & Party Frames running, that frame is built by
 -- EllesmereUI (EUI.lua) and is one of its raid frames in all but position.
@@ -26,9 +29,9 @@ local BACK = { 0.066, 0.066, 0.066 }        -- missing health
 local HOSTILE, NEUTRAL, FRIENDLY = { 0.78, 0.25, 0.25 }, { 0.85, 0.77, 0.36 }, { 0.09, 0.67, 0.19 }
 local POWER = { MANA = { 0.25, 0.45, 1 }, RAGE = { 0.78, 0.2, 0.2 }, ENERGY = { 1, 0.9, 0.3 }, FOCUS = { 1, 0.5, 0.25 } }
 
-local box           -- the grid
-local slots = {}    -- slot frames; slot.b is the unit frame
-local buttons = {}  -- the frames drawn here (own mode)
+local views = {}    -- every view made; view.g is its spotlight, nil while it is spare
+local viewOf = setmetatable({}, { __mode = "k" })   -- spotlight -> view
+local buttons = {}  -- every frame drawn here (own mode), all views together
 local dirty         -- a rebuild is waiting for combat to end
 local derived = false   -- some own-drawn frame shows a unit the game sends no events for
 local probe         -- the first EllesmereUI-built frame, made while choosing the mode
@@ -53,7 +56,8 @@ local function Sample(a)
     if not a then return nil end
     local s
     if a.kind == "target" then return ENEMY
-    elseif a.kind == "targettarget" or a.kind == "boss" then return TANKS[1]
+    elseif a.kind == "targettarget" then return TANKS[1]
+    elseif a.kind == "boss" then return a.of == "target" and TANKS[1] or ENEMY
     elseif a.kind == "focus" then return HEALERS[1]
     elseif a.kind == "focustarget" then return TANKS[2]
     elseif a.kind == "pet" then return PET
@@ -87,6 +91,9 @@ local function UnitColor(unit)
         local _, class = UnitClass(unit)
         return ClassColor(class)
     end
+    -- An NPC by how it stands to you; grey once another group has tagged it.
+    local okTap, tapped = pcall(UnitIsTapDenied or function() end, unit)
+    if okTap and tapped and not issecret(tapped) then return 0.6, 0.6, 0.6 end
     local ok, reaction = pcall(UnitReaction, unit, "player")
     if ok and reaction and not issecret(reaction) then
         local c = reaction <= 3 and HOSTILE or reaction == 4 and NEUTRAL or FRIENDLY
@@ -172,13 +179,14 @@ local function PaintSample(b, s)
 end
 
 local function Paint(b)
-    local db = NS.db
-    local a = NS.GetAssign(b.slot)
+    local g = b.view.g
+    if not g then return end
+    local a = NS.GetAssign(g, b.slot)
     local unit = b.unit
     local live = unit and UnitExists(unit) and true or false
     local sample = (not live) and b.sampleOn and Sample(a) or nil
 
-    b.tag:SetText(db.showTag and NS.AssignLabel(a) or "")
+    b.tag:SetText(g.showTag and NS.AssignLabel(a) or "")
     if live then
         PaintUnit(b, unit)
     elseif sample then
@@ -193,9 +201,9 @@ local function Paint(b)
 end
 
 local function PaintAll()
-    for i = 1, NS.MAX_SLOTS do
+    for i = 1, #buttons do
         local b = buttons[i]
-        if b and (b:IsShown() or b.watch or b.sampleOn) then Paint(b) end
+        if b:IsShown() or b.watch or b.sampleOn then Paint(b) end
     end
 end
 NS.PaintAll = PaintAll
@@ -225,9 +233,9 @@ local function Ring(parent, r, g, b)
     return f
 end
 
-local function MakeButton(i)
-    local b = CreateFrame("Button", "SpotlightUnit" .. i, box, "SecureUnitButtonTemplate")
-    b.slot = i
+local function MakeButton(view, i)
+    local b = CreateFrame("Button", "SpotlightUnit" .. view.n .. "_" .. i, view.box, "SecureUnitButtonTemplate")
+    b.view, b.slot = view, i
     b:RegisterForClicks("AnyUp")
     b:SetAttribute("type1", "target")
     b:SetAttribute("type2", "togglemenu")
@@ -302,16 +310,14 @@ local function IsDerived(unit)
 end
 
 -- One own-drawn frame, placed and pointed at its unit.
-local function ApplyOwn(b, unit, a, w, h, powerH)
-    local db = NS.db
+local function ApplyOwn(b, g, unit, a, w, h, powerH)
     SetUnit(b, unit)
-    if IsDerived(unit) then derived = true end
     b:SetSize(w, h)
     b.hp:SetSize(w - 2, h - 2 - powerH)
     b.power:SetHeight(powerH)
     -- Unlocked with samples on: always there, a made-up unit standing in for
     -- an absent one. Otherwise there while the unit is.
-    b.sampleOn = a ~= nil and db.sample and not db.locked or false
+    b.sampleOn = a ~= nil and NS.db.sample and not g.locked or false
     b.watch = a ~= nil and not b.sampleOn or false
     if UnregisterUnitWatch then UnregisterUnitWatch(b) end
     if b.watch and RegisterUnitWatch then RegisterUnitWatch(b) end
@@ -322,8 +328,9 @@ end
 ---------------------------------------------------------
 --  SECTION: Slots
 ---------------------------------------------------------
-local function MakeSlot(i)
-    local s = CreateFrame("Frame", "SpotlightSlot" .. i, box)
+local function MakeSlot(view, i)
+    local box = view.box
+    local s = CreateFrame("Frame", "SpotlightSlot" .. view.n .. "_" .. i, box)
     s:SetFrameStrata("BACKGROUND")      -- the placeholder sits under the unit frame
 
     local edge = s:CreateTexture(nil, "BACKGROUND")
@@ -354,14 +361,14 @@ local function MakeSlot(i)
     cover:SetScript("OnClick", function(self, mouse)
         if mouse == "RightButton" then
             NS.CloseSlotMenu()
-            NS.SetAssign(i, nil)
+            NS.SetAssign(view.g, i, nil)
         else
-            NS.OpenSlotMenu(i, self)
+            NS.OpenSlotMenu(view.g, i, self)
         end
     end)
     cover:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:AddLine("Slot " .. i .. ": " .. (NS.AssignLabel(NS.GetAssign(i)) or "empty"))
+        GameTooltip:AddLine("Slot " .. i .. ": " .. (NS.AssignLabel(NS.GetAssign(view.g, i), true) or "empty"))
         GameTooltip:AddLine("Click to pick a unit.", 1, 1, 1)
         GameTooltip:AddLine("Right-click to clear.", 1, 1, 1)
         GameTooltip:Show()
@@ -372,16 +379,16 @@ local function MakeSlot(i)
 
     -- The unit frame: EllesmereUI's, or one drawn here.
     if NS.mode == "eui" then
-        local b, err = probe, nil
-        probe = nil
-        if not b then b, err = NS.EUI.Make(i, box) end
+        local b, err
+        if view.n == 1 and i == 1 then b, probe = probe, nil end
+        if not b then b, err = NS.EUI.Make(view.n .. "_" .. i, box) end
         if b then s.b = b else NS.Print("Slot " .. i .. ": EllesmereUI couldn't build the frame: " .. tostring(err)) end
     else
-        s.b = MakeButton(i)
-        buttons[i] = s.b
+        s.b = MakeButton(view, i)
+        buttons[#buttons + 1] = s.b
     end
     if NS.NoteThemeFonts then pcall(NS.NoteThemeFonts, s) end
-    slots[i] = s
+    view.slots[i] = s
     return s
 end
 
@@ -398,16 +405,113 @@ end
 ---------------------------------------------------------
 --  SECTION: Layout and assignments (out of combat)
 ---------------------------------------------------------
-local laidOut       -- the grid has been laid out once
+local laidOut       -- a grid has been laid out once
+local MakeView
 
-function NS.Rebuild()
-    if not box or not NS.mode then return end
-    if InCombatLockdown() then dirty = true return end
-    dirty = false
-    local db = NS.db
+-- The drag bar is exactly as wide as the grid. On a wide grid it is one line:
+-- name, hint, Settings, Lock. Where that doesn't fit, the hint goes first,
+-- then the buttons move to a line of their own under the name, and on the
+-- narrowest grids to a line each.
+local BAR_ROW = 20
+local function FitHandle(view, w)
+    local h = view.handle
+    local title, hint, lock, settings = h.title, h.hint, h.lock, h.settings
+    local tw = (title.GetUnboundedStringWidth and title:GetUnboundedStringWidth() or title:GetStringWidth() or 0)
+    local function Btn(b, bw, point, x, y)
+        b:ClearAllPoints()
+        b:SetSize(bw, 18)
+        b:SetPoint(point, h, point, x, y)
+        local fs = b.GetFontString and b:GetFontString()
+        if fs then
+            fs:SetWidth(math.max(1, bw - 6))
+            fs:SetWordWrap(false)
+        end
+    end
+    title:ClearAllPoints()
+    hint:ClearAllPoints()
+    local rows
+    if w >= tw + 142 then
+        rows = 1
+        title:SetPoint("LEFT", 6, 0)
+        Btn(lock, 54, "RIGHT", -2, 0)
+        Btn(settings, 70, "RIGHT", -58, 0)
+        hint:SetPoint("LEFT", title, "RIGHT", 8, 0)
+        hint:SetPoint("RIGHT", settings, "LEFT", -6, 0)
+    else
+        title:SetPoint("TOPLEFT", 6, -5)
+        title:SetPoint("TOPRIGHT", -6, -5)
+        if w >= 112 then
+            rows = 2
+            local bw = math.floor((w - 6) / 2)
+            Btn(settings, bw, "BOTTOMLEFT", 2, 2)
+            Btn(lock, bw, "BOTTOMRIGHT", -2, 2)
+        else
+            rows = 3
+            Btn(settings, w - 4, "BOTTOMLEFT", 2, 2 + BAR_ROW)
+            Btn(lock, w - 4, "BOTTOMLEFT", 2, 2)
+        end
+    end
+    -- The hint shows whole or not at all.
+    local hw = (hint.GetUnboundedStringWidth and hint:GetUnboundedStringWidth() or hint:GetStringWidth() or 0)
+    hint:SetShown(rows == 1 and w >= tw + 142 + hw + 14)
+    h:SetSize(w, 2 + rows * BAR_ROW)
+end
+
+local function ViewFor(g)
+    local view = viewOf[g]
+    if view then return view end
+    for _, spare in ipairs(views) do
+        if not spare.g then view = spare break end
+    end
+    view = view or MakeView()
+    view.g, view.tier = g, nil
+    viewOf[g] = view
+    return view
+end
+
+-- Each layout has its own place on screen.
+function NS.PlaceBox(g)
+    local view = viewOf[g]
+    if not view then return end
+    local p = NS.L(g).pos
+    view.box:ClearAllPoints()
+    if p then view.box:SetPoint(p.point, UIParent, p.rel, p.x, p.y)
+    else view.box:SetPoint("CENTER", UIParent, "CENTER", 0, 140) end
+end
+
+-- When a spotlight shows: its load conditions. Unlocked, it always shows, so
+-- it can be set up anywhere. The place (open world, dungeon...) is checked
+-- here, on arriving. Group type and combat go to the game's own state driver,
+-- so joining a group or starting a fight takes effect inside a fight too.
+local function ShowGrid(view)
+    local g, box = view.g, view.box
+    if UnregisterStateDriver then UnregisterStateDriver(box, "visibility") end
+    if not g.enabled then box:Hide() return end
+    if not g.locked then box:Show() return end
+    if not NS.PlaceOk(g) then box:Hide() return end
+    local ld = g.load
+    local raid, party, solo = ld.raid ~= false, ld.party ~= false, ld.solo ~= false
+    local combat = ld.combat ~= "any" and ld.combat or nil      -- "in" | "out"
+    local now
+    if IsInRaid() then now = raid elseif IsInGroup() then now = party else now = solo end
+    if combat then
+        local fighting = UnitAffectingCombat and UnitAffectingCombat("player") and true or false
+        if (combat == "in") ~= fighting then now = false end
+    end
+    box:SetShown(now and true or false)
+    if RegisterStateDriver and not (raid and party and solo and not combat) then
+        local first = combat == "in" and "[nocombat] hide; " or combat == "out" and "[combat] hide; " or ""
+        RegisterStateDriver(box, "visibility", first .. ("[group:raid] %s; [group:party] %s; %s"):format(
+            raid and "show" or "hide", party and "show" or "hide", solo and "show" or "hide"))
+    end
+end
+
+local function RebuildOne(g)
+    local view = ViewFor(g)
+    local box = view.box
     local eui = NS.mode == "eui"
     -- Everything below comes from the layout for the group size in force.
-    local L = NS.L()
+    local L = NS.L(g)
     local w, h = L.width, L.height
     if eui then w, h = NS.EUI.Snap(w, h) end    -- whole screen pixels, as EllesmereUI sizes its own
     laidOut = true
@@ -415,21 +519,26 @@ function NS.Rebuild()
     local powerH = rf and rf.powerHeight or 4
     local gap = L.spacing
     local cols, rows = L.cols, L.rows
-    local count = NS.SlotCount()
+    local count = NS.SlotCount(g)
     local boxW = cols * w + (cols - 1) * gap
     box:SetSize(boxW, rows * h + (rows - 1) * gap)
-    if not box.dragging then NS.PlaceBox() end
-    box.handle:SetWidth(math.max(boxW, 300))
-    box.handle.title:SetText(db.perSize and ("Spotlight: " .. NS.TierLabel(NS.ShownTier())) or "Spotlight")
-    NS.ShowGrid()
+    if not view.dragging then NS.PlaceBox(g) end
+    view.handle.title:SetText(g.name .. (g.perSize and (": " .. NS.TierLabel(NS.ShownTier(g))) or ""))
+    FitHandle(view, boxW)
+    view.tab.text:SetText(g.name)
+    view.tab:SetWidth(math.max(64, (view.tab.text:GetStringWidth() or 0) + 14))
+    local spot = NS.TAB_SPOTS[L.tab] or NS.TAB_SPOTS.TOPLEFT
+    view.tab:ClearAllPoints()
+    view.tab:SetPoint(spot[1], box, spot[2], spot[3], spot[4])
+    view.tab.below = spot[4] < 0
+    ShowGrid(view)
 
-    derived = false
     for i = 1, NS.MAX_SLOTS do
         local used = i <= count
-        local s = slots[i]
-        if used and not s then s = MakeSlot(i) end
+        local s = view.slots[i]
+        if used and not s then s = MakeSlot(view, i) end
         if s then
-            local a = used and NS.GetAssign(i) or nil
+            local a = used and NS.GetAssign(g, i) or nil
             local unit = NS.ResolveUnit(a)
             -- Slots number across each row, or down each column.
             local x, y = (i - 1) % cols, math.floor((i - 1) / cols)
@@ -438,8 +547,8 @@ function NS.Rebuild()
             s:SetPoint("TOPLEFT", box, "TOPLEFT", x * (w + gap), -y * (h + gap))
             s:SetSize(w, h)
             s:SetShown(used)
-            s.cover:SetShown(used and not db.locked)
-            PaintPlace(s, a, used and (not db.locked or (a ~= nil and not db.hideEmpty)))
+            s.cover:SetShown(used and not g.locked)
+            PaintPlace(s, a, used and (not g.locked or (a ~= nil and not g.hideEmpty)))
 
             local b = s.b
             if b then
@@ -448,40 +557,66 @@ function NS.Rebuild()
                 if eui then
                     NS.EUI.Size(b, w, h)
                     NS.EUI.SetUnit(b, unit)
-                    NS.EUI.SetTag(b, db.showTag and NS.AssignLabel(a) or "")
+                    NS.EUI.SetTag(b, g.showTag and NS.AssignLabel(a) or "")
                 else
-                    ApplyOwn(b, unit, a, w, h, powerH)
+                    ApplyOwn(b, g, unit, a, w, h, powerH)
                 end
             end
         end
     end
-    box.handle:SetShown(not db.locked)
-    box.tab:SetShown(db.locked)
+    view.handle:SetShown(not g.locked)
+    view.tab:SetShown(g.locked)
+    if g.locked and NS.CloseSlotMenu then NS.CloseSlotMenu(g) end
     -- Another group size took over: the settings window shows that layout's values.
-    local tier = NS.ShownTier()
-    if tier ~= box.tier then
-        box.tier = tier
-        if NS.UI and NS.UI.RefreshAll then NS.UI.RefreshAll() end
+    local tier = NS.ShownTier(g)
+    if tier ~= view.tier then
+        view.tier = tier
+        return true
     end
-    if db.locked and NS.CloseSlotMenu then NS.CloseSlotMenu() end
 end
 
--- When the grid shows: alone, in a party, in a raid, each a setting. Unlocked,
--- it always shows. The game's own state driver does the showing and hiding, so
--- joining or leaving a group in a fight still takes effect.
-function NS.ShowGrid()
-    local db = NS.db
-    if UnregisterStateDriver then UnregisterStateDriver(box, "visibility") end
-    if not db.enabled then box:Hide() return end
-    if not db.locked then box:Show() return end
-    local raid, party, solo = db.showRaid, db.showParty, db.showSolo
-    local now
-    if IsInRaid() then now = raid elseif IsInGroup() then now = party else now = solo end
-    box:SetShown(now and true or false)
-    if RegisterStateDriver and not (raid and party and solo) then
-        RegisterStateDriver(box, "visibility", ("[group:raid] %s; [group:party] %s; %s"):format(
-            raid and "show" or "hide", party and "show" or "hide", solo and "show" or "hide"))
+-- Lays out one spotlight, or all of them (g nil). Out of combat; a call inside
+-- a fight is kept for its end.
+function NS.Rebuild(g)
+    if not NS.mode then return end
+    if InCombatLockdown() then dirty = true return end
+    local changed = false
+    if g then
+        changed = RebuildOne(g)
+    else
+        dirty = false
+        for _, each in ipairs(NS.db.grids) do
+            if RebuildOne(each) then changed = true end
+        end
     end
+    derived = false
+    for i = 1, #buttons do
+        local b = buttons[i]
+        if b.view.g and IsDerived(b.unit) then derived = true break end
+    end
+    if changed and NS.UI and NS.UI.RefreshAll then NS.UI.RefreshAll() end
+end
+
+-- A deleted spotlight: its view is emptied and kept for the next new one.
+function NS.DropGrid(g)
+    local view = viewOf[g]
+    if not view then return end
+    if NS.CloseSlotMenu then NS.CloseSlotMenu(g) end
+    if UnregisterStateDriver then UnregisterStateDriver(view.box, "visibility") end
+    view.box:Hide()
+    for _, s in pairs(view.slots) do
+        local b = s.b
+        if b and NS.mode == "eui" then
+            NS.EUI.SetUnit(b, nil)
+        elseif b then
+            SetUnit(b, nil)
+            if UnregisterUnitWatch then UnregisterUnitWatch(b) end
+            b.watch, b.sampleOn = false, false
+            b:Hide()
+        end
+    end
+    view.g = nil
+    viewOf[g] = nil
 end
 
 -- EllesmereUI resized a frame it built (its raid size changed, or a setting):
@@ -510,7 +645,7 @@ local function ChooseMode(tries)
     else
         local ready, why = E.Ready()
         if ready then
-            local b, err = E.Make(1, box)
+            local b, err = E.Make("1_1", ViewFor(NS.db.grids[1]).box)
             if b then
                 probe = b
                 NS.mode = "eui"
@@ -531,32 +666,23 @@ local function ChooseMode(tries)
 end
 
 ---------------------------------------------------------
---  SECTION: The grid
+--  SECTION: A view: the box, its hover tab and its drag bar
 ---------------------------------------------------------
-local function SavePos()
-    local point, _, rel, x, y = box:GetPoint()
-    NS.L().pos = { point = point, rel = rel, x = x, y = y }
-end
-
--- Each layout has its own place on screen.
-function NS.PlaceBox()
-    if not box then return end
-    local p = NS.L().pos
-    box:ClearAllPoints()
-    if p then box:SetPoint(p.point, UIParent, p.rel, p.x, p.y)
-    else box:SetPoint("CENTER", UIParent, "CENTER", 0, 140) end
-end
-
-function NS.BuildFrames()
-    box = CreateFrame("Frame", "SpotlightFrame", UIParent)
+function MakeView()
+    local view = { n = #views + 1, slots = {} }
+    views[view.n] = view
+    local box = CreateFrame("Frame", "SpotlightFrame" .. view.n, UIParent)
     box:SetFrameStrata("LOW")
     box:SetMovable(true)
     box:SetClampedToScreen(true)
-    NS.PlaceBox()
+    box:SetPoint("CENTER", UIParent, "CENTER", 0, 140)
+    box:Hide()
+    view.box = box
 
-    -- Locked: a tab above the grid's top-left corner that shows only under the
-    -- mouse. A plain button, so it works in a fight (unlocking itself doesn't).
-    local tab = CreateFrame("Button", "SpotlightTab", box, "BackdropTemplate")
+    -- Locked: a tab just outside the grid (the layout says which side) that
+    -- shows only under the mouse. A plain button, so it works in a fight
+    -- (unlocking itself doesn't).
+    local tab = CreateFrame("Button", "SpotlightTab" .. view.n, box, "BackdropTemplate")
     tab:SetFrameStrata("MEDIUM")
     tab:SetSize(64, 14)
     tab:SetPoint("BOTTOMLEFT", box, "TOPLEFT", 0, 2)
@@ -570,8 +696,8 @@ function NS.BuildFrames()
     tab:SetAlpha(0)
     tab:SetScript("OnEnter", function(self)
         self:SetAlpha(1)
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:AddLine("Spotlight")
+        GameTooltip:SetOwner(self, self.below and "ANCHOR_BOTTOM" or "ANCHOR_TOP")
+        GameTooltip:AddLine(view.g and view.g.name or "Spotlight")
         GameTooltip:AddLine("Click to unlock.", 1, 1, 1)
         GameTooltip:AddLine("Right-click for settings.", 1, 1, 1)
         GameTooltip:Show()
@@ -581,10 +707,11 @@ function NS.BuildFrames()
         GameTooltip:Hide()
     end)
     tab:SetScript("OnClick", function(_, mouse)
-        if mouse == "RightButton" then NS.ShowConfig() else NS.SetLocked(false) end
+        if not view.g then return end
+        if mouse == "RightButton" then NS.ShowConfig(view.g) else NS.SetLocked(view.g, false) end
     end)
     tab:Hide()
-    box.tab = tab
+    view.tab = tab
     if NS.NoteThemeFonts then pcall(NS.NoteThemeFonts, tab) end
 
     -- Unlocked: a bar above the grid to drag it by.
@@ -596,38 +723,44 @@ function NS.BuildFrames()
     handle:RegisterForDrag("LeftButton")
     handle:SetScript("OnDragStart", function()
         if InCombatLockdown() then return end
-        box.dragging = true
+        view.dragging = true
         box:StartMoving()
     end)
     handle:SetScript("OnDragStop", function()
         box:StopMovingOrSizing()
-        box.dragging = nil
-        SavePos()
+        view.dragging = nil
+        if not view.g then return end
+        local point, _, rel, x, y = box:GetPoint()
+        NS.L(view.g).pos = { point = point, rel = rel, x = x, y = y }
     end)
-    local title = NS.UI.Text(handle, "Spotlight", "GameFontNormalSmall")
-    title:SetPoint("LEFT", 6, 0)
-    local lock = NS.UI.Button(handle, "Lock", 54, 18, function() NS.SetLocked(true) end)
-    lock:SetPoint("RIGHT", -2, 0)
-    local settings = NS.UI.Button(handle, "Settings", 70, 18, function() NS.ShowConfig() end)
-    settings:SetPoint("RIGHT", lock, "LEFT", -2, 0)
-    local hint = NS.UI.Text(handle, "Drag to move. Click a frame to pick its unit.", "GameFontDisableSmall")
-    hint:SetPoint("LEFT", title, "RIGHT", 8, 0)
-    hint:SetPoint("RIGHT", settings, "LEFT", -6, 0)
-    handle.title = title
-    hint:SetWordWrap(false)
+    -- FitHandle places these for the grid's width.
+    handle.title = NS.UI.Text(handle, "Spotlight", "GameFontNormalSmall")
+    handle.title:SetJustifyH("LEFT")
+    handle.title:SetWordWrap(false)
+    handle.lock = NS.UI.Button(handle, "Lock", 54, 18, function() NS.SetLocked(view.g, true) end)
+    handle.settings = NS.UI.Button(handle, "Settings", 70, 18, function() NS.ShowConfig(view.g) end)
+    handle.hint = NS.UI.Text(handle, "Drag to move. Click a frame to pick its unit.", "GameFontDisableSmall")
+    handle.hint:SetJustifyH("LEFT")
+    handle.hint:SetWordWrap(false)
     handle:Hide()
-    box.handle = handle
+    view.handle = handle
     if NS.NoteThemeFonts then pcall(NS.NoteThemeFonts, handle) end
+    return view
+end
 
+function NS.BuildFrames()
     local driver = CreateFrame("Frame")
-    for _, e in ipairs({ "GROUP_ROSTER_UPDATE", "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED",
-        "PLAYER_TARGET_CHANGED", "PLAYER_FOCUS_CHANGED", "UNIT_TARGET", "UNIT_PET", "PLAYER_ROLES_ASSIGNED" }) do
+    for _, e in ipairs({ "GROUP_ROSTER_UPDATE", "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED",
+        "PLAYER_TARGET_CHANGED", "PLAYER_FOCUS_CHANGED", "UNIT_TARGET", "UNIT_PET", "PLAYER_ROLES_ASSIGNED",
+        "INSTANCE_ENCOUNTER_ENGAGE_UNIT" }) do
         pcall(driver.RegisterEvent, driver, e)
     end
     driver:SetScript("OnEvent", function(_, event)
         if event == "PLAYER_REGEN_DISABLED" then
             -- Lock before the fight: the frames can't change inside one.
-            if not NS.db.locked then NS.SetLocked(true) end
+            for _, g in ipairs(NS.db.grids) do
+                if not g.locked then NS.SetLocked(nil, true) break end
+            end
         elseif event == "PLAYER_REGEN_ENABLED" then
             if dirty == "mode" then
                 dirty = nil
@@ -637,7 +770,8 @@ function NS.BuildFrames()
             end
         elseif event == "UNIT_TARGET" then
             if derived then PaintAll() end
-        elseif event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_FOCUS_CHANGED" then
+        elseif event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_FOCUS_CHANGED"
+            or event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then      -- a boss unit has somebody else in it
             PaintAll()
         else
             NS.Rebuild()
@@ -650,9 +784,9 @@ function NS.BuildFrames()
         since = since + elapsed
         if since < 0.25 then return end
         since = 0
-        for i = 1, NS.MAX_SLOTS do
+        for i = 1, #buttons do
             local b = buttons[i]
-            if b and IsDerived(b.unit) and (b:IsShown() or b.watch) then Paint(b) end
+            if IsDerived(b.unit) and (b:IsShown() or b.watch) then Paint(b) end
         end
     end)
 
